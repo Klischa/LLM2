@@ -9,6 +9,8 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.klischa.llmnotes.agent.AgentEngine
+import com.klischa.llmnotes.agent.AgentSession
 import com.klischa.llmnotes.api.ApiChatMessage
 import com.klischa.llmnotes.api.LLMProviderType
 import com.klischa.llmnotes.api.OpenCodeClient
@@ -189,8 +191,6 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val TAG = "LLMViewModel"
-        private const val MAX_AGENT_STEPS = 20
-        private const val MAX_CONSECUTIVE_RECOVERIES = 2
         private const val PREFS_NAME = "llm_app_prefs"
         private const val PREF_LAST_MODEL_PATH = "last_model_path"
         private const val PREF_LAST_MODEL_URI = "last_model_uri"
@@ -1886,12 +1886,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             rolesList.add("user")
             contentsList.add(finalUserPromptForModel)
 
-            val maxSteps = if (agentEnabled) MAX_AGENT_STEPS else 1
-            val agentSteps = mutableListOf<AgentStepLog>()
-            val startTime = System.currentTimeMillis()
-            var totalTokens = 0
-            var finalStepText = ""
-            var accumulatedAnswerParts = StringBuilder()
+            val session = AgentSession(maxSteps = if (agentEnabled) AgentEngine.MAX_AGENT_STEPS else 1)
+            val maxSteps = session.maxSteps
+            val agentSteps = session.steps
 
             // Ветка 1: Внешний облачный API (DeepSeek / OpenRouter / Groq / OpenCode ZEN / GO) с многошаговым самовосстанавливающимся агентным циклом
             if (!isLocal) {
@@ -1907,16 +1904,13 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                var consecutiveRecoveries = 0
-                var lengthContinuationUsed = false
-
                 try {
                     for (step in 1..maxSteps) {
                         if (isRemoteCancelled || !isActiveEpoch()) break
                         val stepBuilder = StringBuilder()
                         val stepsPrefix = buildStepsPrefix(agentSteps)
-                        val priorContinuationPrefix = if (accumulatedAnswerParts.isNotEmpty()) {
-                            accumulatedAnswerParts.toString() + "\n"
+                        val priorContinuationPrefix = if (session.accumulatedAnswerParts.isNotEmpty()) {
+                            session.accumulatedAnswerParts.toString() + "\n"
                         } else ""
 
                         val streamRes = OpenCodeClient.streamChatCompletions(
@@ -1930,12 +1924,12 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                             thinkingEnabled = activeThinkingEnabled,
                             onToken = { tokenPiece ->
                                 if (!isRemoteCancelled && isActiveEpoch()) {
-                                    totalTokens++
+                                    session.totalTokens++
                                     stepBuilder.append(tokenPiece)
                                     val currentStepClean = ThoughtParser.cleanStopTokens(stepBuilder.toString())
                                     val liveDisplay = stepsPrefix + priorContinuationPrefix + currentStepClean
-                                    val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                                    val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
+                                    val elapsedSec = (System.currentTimeMillis() - session.startTime) / 1000f
+                                    val speed = if (elapsedSec > 0.05f) session.totalTokens / elapsedSec else 0.0f
 
                                     _uiState.update { current ->
                                         val msgs = current.messages.map { m ->
@@ -1947,7 +1941,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                         }
                                         current.copy(
                                             messages = msgs,
-                                            totalTokensGenerated = totalTokens,
+                                            totalTokensGenerated = session.totalTokens,
                                             tokensPerSecond = speed,
                                             generationTimeSeconds = elapsedSec
                                         )
@@ -1959,7 +1953,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                         if (!isActiveEpoch()) return@launch
                         val stepRaw = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                        finalStepText = if (priorContinuationPrefix.isNotEmpty()) {
+                        session.finalStepText = if (priorContinuationPrefix.isNotEmpty()) {
                             priorContinuationPrefix + stepRaw
                         } else {
                             stepRaw
@@ -1978,8 +1972,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                         if (toolCalls.isNotEmpty()) {
                             val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
-                            consecutiveRecoveries = 0
-                            accumulatedAnswerParts = StringBuilder()
+                            session.consecutiveRecoveries = 0
+                            session.accumulatedAnswerParts = StringBuilder()
 
                             if (step < maxSteps) {
                                 // Выполняем запрошенные агентом инструменты (с подтверждением опасных действий!)
@@ -2005,7 +1999,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                 apiMessages.add(
                                     ApiChatMessage(
                                         role = "user",
-                                        content = "${batch.observation}\n\nПроанализируй результат и продолжи выполнение задачи (вызови следующий инструмент через <tool_call>, если нужно) или дай итоговый ответ пользователю на русском языке.",
+                                        content = AgentEngine.observationPromptRemote(batch.observation),
                                         imageDataUrls = visionImages
                                     )
                                 )
@@ -2022,7 +2016,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                 apiMessages.add(
                                     ApiChatMessage(
                                         "user",
-                                        "Достигнут лимит шагов агента ($maxSteps). Не вызывай больше инструменты — кратко подведи итог выполненных действий и укажи, что осталось сделать, на русском языке."
+                                        AgentEngine.stepsLimitSummaryNudge(maxSteps),
                                     )
                                 )
                                 _uiState.update { it.copy(statusMessage = "Агент формирует итог...") }
@@ -2039,22 +2033,22 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                                     thinkingEnabled = activeThinkingEnabled,
                                     onToken = { piece ->
                                         if (!isRemoteCancelled && isActiveEpoch()) {
-                                            totalTokens++
+                                            session.totalTokens++
                                             summaryBuilder.append(piece)
                                             val liveDisplay = finalStepsPrefix + ThoughtParser.cleanStopTokens(summaryBuilder.toString())
-                                            val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                                            val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
+                                            val elapsedSec = (System.currentTimeMillis() - session.startTime) / 1000f
+                                            val speed = if (elapsedSec > 0.05f) session.totalTokens / elapsedSec else 0.0f
                                             _uiState.update { current ->
                                                 val msgs = current.messages.map { m ->
                                                     if (m.id == assistantMsgId) m.copy(text = liveDisplay, tokensPerSec = speed, isStreaming = true) else m
                                                 }
-                                                current.copy(messages = msgs, totalTokensGenerated = totalTokens, tokensPerSecond = speed, generationTimeSeconds = elapsedSec)
+                                                current.copy(messages = msgs, totalTokensGenerated = session.totalTokens, tokensPerSecond = speed, generationTimeSeconds = elapsedSec)
                                             }
                                         }
                                     },
                                     isCancelled = { isRemoteCancelled || !isActiveEpoch() }
                                 )
-                                finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
+                                session.finalStepText = ThoughtParser.cleanStopTokens(summaryBuilder.toString())
                                 break
                             }
                         }
@@ -2064,46 +2058,38 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                         if (agentEnabled && !isRemoteCancelled && step < maxSteps) {
                             val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
 
-                            if (extraction.hadMalformedAttempt && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                                consecutiveRecoveries++
-                                val cleanNote = parsedStep.answerText.take(400).ifBlank { "(некорректный вызов инструмента)" }
+                            if (extraction.hadMalformedAttempt && session.consecutiveRecoveries < AgentEngine.MAX_CONSECUTIVE_RECOVERIES) {
+                                session.consecutiveRecoveries++
+                                val cleanNote = parsedStep.answerText.take(400).ifBlank { AgentEngine.MALFORMED_PLACEHOLDER }
                                 apiMessages.add(ApiChatMessage("assistant", cleanNote))
                                 apiMessages.add(
                                     ApiChatMessage(
                                         "user",
-                                        "Ошибка разбора <tool_call>: ${extraction.malformedReason ?: "некорректный JSON"}. " +
-                                        "Повтори вызов инструмента в строго валидном JSON внутри <tool_call>{\"tool\": \"имя\", \"args\": {...}}</tool_call> " +
-                                        "(экранируй переносы строк как \\n и кавычки как \\\"). Не пиши лишних тегов."
+                                        AgentEngine.malformedToolCallNudge(extraction.malformedReason),
                                     )
                                 )
-                                _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды (попытка $consecutiveRecoveries)...") }
+                                _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды (попытка ${session.consecutiveRecoveries})...") }
                                 continue
                             }
 
-                            if (parsedStep.answerText.isBlank() && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                                consecutiveRecoveries++
-                                val nudge = if (streamRes.finishReason == "length") {
-                                    "Твои рассуждения оборвались по лимиту длины ответа. Сразу вызови нужный инструмент через <tool_call> или кратко ответь пользователю на русском языке."
-                                } else {
-                                    "Ты завершил рассуждение, но не вызвал инструмент и не написал ответ пользователю. " +
-                                    "Если нужно выполнить действие — выведи валидный блок <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>, " +
-                                    "иначе дай понятный итоговый ответ пользователю на русском языке."
-                                }
+                            if (parsedStep.answerText.isBlank() && session.consecutiveRecoveries < AgentEngine.MAX_CONSECUTIVE_RECOVERIES) {
+                                session.consecutiveRecoveries++
+                                val nudge = AgentEngine.thinkingDoneNudgeRemote(streamRes.finishReason == "length")
                                 // Соблюдаем строгое чередование user -> assistant -> user (важно для DeepSeek R1 / Anthropic / Qwen)
-                                apiMessages.add(ApiChatMessage("assistant", "(рассуждение завершено)"))
+                                apiMessages.add(ApiChatMessage("assistant", AgentEngine.THINKING_DONE_PLACEHOLDER))
                                 apiMessages.add(ApiChatMessage("user", nudge))
                                 _uiState.update { it.copy(statusMessage = "Агент продолжает работу после рассуждения...") }
                                 continue
                             }
 
-                            if (streamRes.finishReason == "length" && parsedStep.answerText.isNotBlank() && !lengthContinuationUsed) {
-                                lengthContinuationUsed = true
-                                accumulatedAnswerParts.append(parsedStep.answerText)
+                            if (streamRes.finishReason == "length" && parsedStep.answerText.isNotBlank() && !session.lengthContinuationUsed) {
+                                session.lengthContinuationUsed = true
+                                session.accumulatedAnswerParts.append(parsedStep.answerText)
                                 apiMessages.add(ApiChatMessage("assistant", parsedStep.answerText))
                                 apiMessages.add(
                                     ApiChatMessage(
                                         "user",
-                                        "Твой ответ оборвался из-за лимита длины. Продолжи строго с того места, где остановился, не повторяя уже написанное."
+                                        AgentEngine.lengthContinuationNudge()
                                     )
                                 )
                                 _uiState.update { it.copy(statusMessage = "Агент продолжает обрезанный ответ...") }
@@ -2116,9 +2102,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (!isActiveEpoch()) return@launch
 
-                    val totalElapsed = (System.currentTimeMillis() - startTime) / 1000f
-                    val finalSpeed = if (totalElapsed > 0.05f) totalTokens / totalElapsed else 0.0f
-                    val cleanFinalBody = AgentTools.stripToolCallBlocks(finalStepText)
+                    val totalElapsed = (System.currentTimeMillis() - session.startTime) / 1000f
+                    val finalSpeed = if (totalElapsed > 0.05f) session.totalTokens / totalElapsed else 0.0f
+                    val cleanFinalBody = AgentTools.stripToolCallBlocks(session.finalStepText)
                     val finalText = buildStepsPrefix(agentSteps) + cleanFinalBody
                     val wasCancelled = isRemoteCancelled
 
@@ -2137,7 +2123,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     val doneStatus = if (wasCancelled) {
                         "Генерация остановлена пользователем"
                     } else {
-                        "Готово. Токенов: $totalTokens (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                        "Готово. Токенов: ${session.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
                     }
 
                     _uiState.update { current ->
@@ -2200,7 +2186,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Ветка 2: Локальная модель GGUF (также с самовосстановлением агентного цикла!)
-            var localConsecutiveRecoveries = 0
+            session.consecutiveRecoveries = 0
             for (step in 1..maxSteps) {
                 if (isLocalCancelled || !isActiveEpoch()) break
                 val formattedPrompt = LlamaBridge.nativeFormatChat(
@@ -2212,7 +2198,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                 val callback = LlamaBridge.TokenCallback { tokenPiece ->
                     if (!isLocalCancelled && isActiveEpoch()) {
-                        totalTokens++
+                        session.totalTokens++
                         stepBuilder.append(tokenPiece)
 
                         for (marker in ThoughtParser.STOP_MARKERS) {
@@ -2226,8 +2212,8 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                         val currentStepClean = ThoughtParser.cleanStopTokens(stepBuilder.toString())
                         val liveDisplay = stepsPrefix + currentStepClean
-                        val elapsedSec = (System.currentTimeMillis() - startTime) / 1000f
-                        val speed = if (elapsedSec > 0.05f) totalTokens / elapsedSec else 0.0f
+                        val elapsedSec = (System.currentTimeMillis() - session.startTime) / 1000f
+                        val speed = if (elapsedSec > 0.05f) session.totalTokens / elapsedSec else 0.0f
 
                         _uiState.update { current ->
                             val msgs = current.messages.map { m ->
@@ -2239,7 +2225,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             current.copy(
                                 messages = msgs,
-                                totalTokensGenerated = totalTokens,
+                                totalTokensGenerated = session.totalTokens,
                                 tokensPerSecond = speed,
                                 generationTimeSeconds = elapsedSec
                             )
@@ -2257,7 +2243,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (!isActiveEpoch()) return@launch
                 val stepRaw = ThoughtParser.cleanStopTokens(stepBuilder.toString())
-                finalStepText = stepRaw
+                session.finalStepText = stepRaw
 
                 val extraction = if (agentEnabled && !activePlanOnlyMode && !isLocalCancelled) {
                     AgentTools.extractToolCallsDetailed(stepRaw)
@@ -2268,7 +2254,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
                 if (toolCalls.isNotEmpty()) {
                     val stepReasoning = ThoughtParser.parse(stepRaw, isStreaming = false).thinkingText.orEmpty()
-                    localConsecutiveRecoveries = 0
+                    session.consecutiveRecoveries = 0
                     if (step == maxSteps) break
 
                     val batch = executeAgentToolCalls(
@@ -2284,30 +2270,29 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                     rolesList.add("assistant")
                     contentsList.add(AgentTools.buildAssistantTurnForHistory(stepRaw, toolCalls))
                     rolesList.add("user")
-                    contentsList.add("${batch.observation.take(4000)}\n\nПродолжи задачу или ответь пользователю на русском языке.")
+                    contentsList.add(AgentEngine.observationPromptLocal(batch.observation))
                     continue
                 }
 
                 if (agentEnabled && !isLocalCancelled && step < maxSteps) {
                     val parsedStep = ThoughtParser.parse(stepRaw, isStreaming = false)
-                    if (extraction.hadMalformedAttempt && localConsecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                        localConsecutiveRecoveries++
+                    if (extraction.hadMalformedAttempt && session.consecutiveRecoveries < AgentEngine.MAX_CONSECUTIVE_RECOVERIES) {
+                        session.consecutiveRecoveries++
                         rolesList.add("assistant")
-                        contentsList.add(parsedStep.answerText.take(200).ifBlank { "(некорректный вызов инструмента)" })
+                        contentsList.add(parsedStep.answerText.take(200).ifBlank { AgentEngine.MALFORMED_PLACEHOLDER })
                         rolesList.add("user")
                         contentsList.add(
-                            "Ошибка формата <tool_call> (${extraction.malformedReason ?: "некорректный JSON"}). " +
-                            "Повтори вызов инструмента в валидном JSON: <tool_call>{\"tool\": \"...\", \"args\": {...}}</tool_call>."
+                            AgentEngine.malformedToolCallNudgeLocal(extraction.malformedReason)
                         )
                         _uiState.update { it.copy(statusMessage = "Агент исправляет формат команды...") }
                         continue
                     }
-                    if (parsedStep.answerText.isBlank() && localConsecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
-                        localConsecutiveRecoveries++
+                    if (parsedStep.answerText.isBlank() && session.consecutiveRecoveries < AgentEngine.MAX_CONSECUTIVE_RECOVERIES) {
+                        session.consecutiveRecoveries++
                         rolesList.add("assistant")
-                        contentsList.add("(рассуждение завершено)")
+                        contentsList.add(AgentEngine.THINKING_DONE_PLACEHOLDER)
                         rolesList.add("user")
-                        contentsList.add("Дай итоговый ответ пользователю на русском языке или вызови инструмент через <tool_call>.")
+                        contentsList.add(AgentEngine.thinkingDoneNudgeLocal())
                         _uiState.update { it.copy(statusMessage = "Агент продолжает после рассуждения...") }
                         continue
                     }
@@ -2318,9 +2303,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
 
             if (!isActiveEpoch()) return@launch
 
-            val totalElapsed = (System.currentTimeMillis() - startTime) / 1000f
-            val finalSpeed = if (totalElapsed > 0.05f) totalTokens / totalElapsed else 0.0f
-            val cleanFinalBody = AgentTools.stripToolCallBlocks(finalStepText)
+            val totalElapsed = (System.currentTimeMillis() - session.startTime) / 1000f
+            val finalSpeed = if (totalElapsed > 0.05f) session.totalTokens / totalElapsed else 0.0f
+            val cleanFinalBody = AgentTools.stripToolCallBlocks(session.finalStepText)
             val finalText = buildStepsPrefix(agentSteps) + cleanFinalBody
             val wasCancelled = isLocalCancelled
 
@@ -2339,7 +2324,7 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             val doneStatus = if (wasCancelled) {
                 "Генерация остановлена пользователем"
             } else {
-                "Готово. Токенов: $totalTokens (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
+                "Готово. Токенов: ${session.totalTokens} (~${String.format(Locale.US, "%.1f", finalSpeed)} tok/s)$stepsNote$fileNote"
             }
 
             _uiState.update { current ->
