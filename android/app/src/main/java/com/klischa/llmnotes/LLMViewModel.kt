@@ -15,6 +15,9 @@ import com.klischa.llmnotes.api.OpenCodeClient
 import com.klischa.llmnotes.browser.AgentBrowserEngine
 import com.klischa.llmnotes.browser.BrowserSearchEngine
 import com.klischa.llmnotes.security.SecureKeyStore
+import com.klischa.llmnotes.ui.buildDeepSeekSystemPrefix
+import com.klischa.llmnotes.web.DeepSeekWebBridge
+import com.klischa.llmnotes.web.DeepSeekWebController
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -133,6 +136,10 @@ data class UiState(
     // Встроенный веб-чат DeepSeek (провайдер без API-ключа)
     val isDeepSeekWebVisible: Boolean = false,
     val deepSeekWebSeedPrompt: String = "",
+    // v1.4.7: tool-loop в веб-чате DeepSeek (по умолчанию выключен)
+    val deepSeekToolLoopEnabled: Boolean = false,
+    val deepSeekEnabledTools: Set<String> = DeepSeekWebController.DEFAULT_SAFE_TOOLS,
+    val deepSeekSkillsEnabled: Boolean = false,
     val browserSearchEngine: BrowserSearchEngine = BrowserSearchEngine.DUCKDUCKGO,
     val browserIncognitoMode: Boolean = false,
     val termuxStatus: TermuxStatus = TermuxStatus(isInstalled = false, hasRunPermission = false),
@@ -202,6 +209,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_AGENT_CONFIRM_MODE = "agent_confirm_mode"
         private const val PREF_BROWSER_SEARCH_ENGINE = "browser_search_engine"
         private const val PREF_BROWSER_INCOGNITO = "browser_incognito"
+        private const val PREF_DS_TOOL_LOOP_ENABLED = "ds_tool_loop_enabled"
+        private const val PREF_DS_ENABLED_TOOLS = "ds_enabled_tools"
+        private const val PREF_DS_SKILLS_ENABLED = "ds_skills_enabled"
     }
 
     fun saveLastModelInfo(directPath: String?, uriStr: String?, displayName: String) {
@@ -357,6 +367,14 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
         val savedEngineStr = prefs.getString(PREF_BROWSER_SEARCH_ENGINE, BrowserSearchEngine.DUCKDUCKGO.id)
         val browserEngine = BrowserSearchEngine.fromString(savedEngineStr) ?: BrowserSearchEngine.DUCKDUCKGO
         val browserIncognito = prefs.getBoolean(PREF_BROWSER_INCOGNITO, false)
+        val dsToolLoop = prefs.getBoolean(PREF_DS_TOOL_LOOP_ENABLED, false)
+        val dsSkills = prefs.getBoolean(PREF_DS_SKILLS_ENABLED, false)
+        val dsToolsRaw = prefs.getStringSet(PREF_DS_ENABLED_TOOLS, null)
+        val dsTools = dsToolsRaw
+            ?.filter { it in DeepSeekWebController.ALL_TOOLS }
+            ?.toSet()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DeepSeekWebController.DEFAULT_SAFE_TOOLS
         AgentBrowserEngine.initSettings(browserEngine, browserIncognito)
 
         val termuxStatus = TermuxBridge.checkStatus(app)
@@ -375,6 +393,9 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 agentConfirmationMode = confirmMode,
                 browserSearchEngine = browserEngine,
                 browserIncognitoMode = browserIncognito,
+                deepSeekToolLoopEnabled = dsToolLoop,
+                deepSeekEnabledTools = dsTools,
+                deepSeekSkillsEnabled = dsSkills,
                 termuxStatus = termuxStatus
             )
             updated.copy(statusMessage = buildIdleStatus(updated))
@@ -398,6 +419,57 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
                 deepSeekWebSeedPrompt = if (visible) it.deepSeekWebSeedPrompt else ""
             )
         }
+    }
+
+    /**
+     * Возврат из полноэкранного веб-чата в нативную ленту.
+     *
+     * Закрывает веб-экран и просит скрытый хост перечитать страницу с текущими
+     * куками. Сообщения, отправленные сразу после возврата, уходят уже в фоновый
+     * WebView; увеличенное окно ожидания в [startHiddenWebExchange] даёт странице
+     * время дорисоваться, чтобы форма не осталась пустой.
+     */
+    fun returnToChatFromWeb() {
+        DeepSeekWebBridge.requestReload()
+        _uiState.update {
+            it.copy(
+                isDeepSeekWebVisible = false,
+                deepSeekWebSeedPrompt = "",
+                statusMessage = "Веб-чат свёрнут: DeepSeek перечитывает страницу в фоне…"
+            )
+        }
+    }
+
+    /** v1.4.7: главный переключатель tool-loop в веб-чате DeepSeek. */
+    fun setDeepSeekToolLoopEnabled(enabled: Boolean) {
+        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(PREF_DS_TOOL_LOOP_ENABLED, enabled).apply()
+        _uiState.update {
+            it.copy(
+                deepSeekToolLoopEnabled = enabled,
+                statusMessage = if (enabled)
+                    "🔧 Инструменты в веб-чате включены: ответы DeepSeek будут уходить с данными инструментов"
+                else
+                    "Веб-чат DeepSeek: обычный режим без инструментов"
+            )
+        }
+    }
+
+    /** v1.4.7: включение/отключение отдельного инструмента в tool-loop. */
+    fun setDeepSeekToolEnabled(tool: String, enabled: Boolean) {
+        if (tool !in DeepSeekWebController.ALL_TOOLS) return
+        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val next = _uiState.value.deepSeekEnabledTools.toMutableSet()
+        if (enabled) next.add(tool) else next.remove(tool)
+        prefs.edit().putStringSet(PREF_DS_ENABLED_TOOLS, next).apply()
+        _uiState.update { it.copy(deepSeekEnabledTools = next.toSet()) }
+    }
+
+    /** v1.4.7: передавать ли активные скиллы в промпт веб-чата. */
+    fun setDeepSeekSkillsEnabled(enabled: Boolean) {
+        val prefs = getApplication<Application>().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(PREF_DS_SKILLS_ENABLED, enabled).apply()
+        _uiState.update { it.copy(deepSeekSkillsEnabled = enabled) }
     }
 
     /**
@@ -1421,6 +1493,149 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
      * Если модель уже генерирует ответ — безопасно ставит дополнение в очередь (`enqueueFollowUp`),
      * не перебивая текущее сообщение.
      */
+    // ==================== Фоновый веб-чат DeepSeek (без прыжков между окнами) ====================
+
+    /**
+     * Отправляет сообщение в невидимый WebView DeepSeek и возвращает ответ
+     * в обычную ленту чата. Полноэкранный сайт при этом не открывается.
+     */
+    private fun startHiddenWebExchange(prompt: String, snapshot: UiState) {
+        val userMessage = ChatMessage(role = MessageRole.USER, text = prompt)
+        val assistantMessage = ChatMessage(role = MessageRole.ASSISTANT, text = "", isStreaming = true)
+        val assistantId = assistantMessage.id
+        val chatIdSnapshot = snapshot.currentChatId
+        val toolLoopOn = snapshot.deepSeekToolLoopEnabled
+        val enabledTools = snapshot.deepSeekEnabledTools
+        val systemPrefix = buildDeepSeekSystemPrefix(
+            skillsEnabled = snapshot.deepSeekSkillsEnabled,
+            skills = snapshot.skills,
+            userPrompt = prompt,
+            termuxStatus = snapshot.termuxStatus,
+            searchEngine = snapshot.browserSearchEngine
+        )
+
+        _uiState.update {
+            it.copy(
+                messages = it.messages + userMessage + assistantMessage,
+                inputText = "",
+                attachedDoc = null,
+                isGenerating = true,
+                pendingToolApproval = null,
+                activeToolStatus = if (toolLoopOn) "DeepSeek: цикл с инструментами..." else "DeepSeek: ожидание ответа...",
+                statusMessage = ""
+            )
+        }
+
+        isRemoteCancelled = false
+        val myEpoch = generationEpoch.incrementAndGet()
+
+        fun patchAssistant(text: String, streaming: Boolean) {
+            _uiState.update { st ->
+                st.copy(messages = st.messages.map {
+                    if (it.id == assistantId) it.copy(text = text, isStreaming = streaming) else it
+                })
+            }
+        }
+
+        fun fail(reason: String) {
+            if (generationEpoch.get() != myEpoch) return
+            patchAssistant("⚠️ $reason", false)
+            _uiState.update { it.copy(isGenerating = false, activeToolStatus = null, statusMessage = reason) }
+        }
+
+        // Фоновый путь не сработал (страница не готова): показываем причину
+        // в ленте и открываем полноэкранный сайт для ручного входа.
+        fun openWebFallback(reason: String) {
+            if (generationEpoch.get() != myEpoch) return
+            patchAssistant("⚠️ $reason", false)
+            _uiState.update {
+                it.copy(
+                    isGenerating = false,
+                    activeToolStatus = null,
+                    statusMessage = reason,
+                    isDeepSeekWebVisible = true,
+                    isBrowserVisible = false,
+                    deepSeekWebSeedPrompt = prompt.trim()
+                )
+            }
+        }
+
+        generationJob = viewModelScope.launch(Dispatchers.IO) {
+            val chatId = chatIdSnapshot.ifBlank {
+                val newId = UUID.randomUUID().toString()
+                dbHelper.createSession(newId, prompt.replace("\n", " ").take(40))
+                _uiState.update { it.copy(currentChatId = newId) }
+                newId
+            }
+            runCatching { dbHelper.saveMessage(chatId, userMessage) }
+            runCatching {
+                val sessions = dbHelper.getAllSessions()
+                _uiState.update { it.copy(chatSessions = sessions) }
+            }
+
+            val pair = DeepSeekWebBridge.awaitReady(timeoutMs = 40_000L)
+            if (pair == null) {
+                openWebFallback("Фоновый веб-чат DeepSeek не готов — нужно один раз войти в аккаунт.")
+                return@launch
+            }
+            val (web, controller) = pair
+
+            // После возврата из полноэкранного экрана страница грузится заново,
+            // поэтому окно ожидания расширено: иначе форма ещё пуста и отправка падает.
+            if (!DeepSeekWebBridge.awaitInputReady(web, controller, timeoutMs = 45_000L)) {
+                openWebFallback("Поле ввода DeepSeek не появилось — проверьте VPN и войдите в аккаунт.")
+                return@launch
+            }
+
+            if (toolLoopOn) {
+                val outcome = runCatching {
+                    controller.runToolLoop(
+                        web = web,
+                        userPrompt = prompt,
+                        policy = DeepSeekWebController.ToolPolicy(enabledTools = enabledTools),
+                        systemPrefix = systemPrefix,
+                        isCancelled = { isRemoteCancelled },
+                        onStatus = { s -> _uiState.update { it.copy(activeToolStatus = s) } },
+                        onPartial = { p -> patchAssistant(p, true) }
+                    )
+                }.getOrNull()
+                if (outcome == null || outcome.failed) {
+                    fail(outcome?.failReason ?: "Сбой цикла инструментов в веб-чате")
+                    return@launch
+                }
+                val text = outcome.finalText.trim()
+                if (text.isEmpty()) {
+                    fail("DeepSeek вернул пустой ответ")
+                    return@launch
+                }
+                patchAssistant(text, false)
+                _uiState.update { it.copy(isGenerating = false, activeToolStatus = null, statusMessage = "") }
+                runCatching { dbHelper.saveMessage(chatId, assistantMessage.copy(text = text, isStreaming = false)) }
+                return@launch
+            }
+
+            // Проверяем не только клик, но и факт отправки: иначе форма могла
+            // молча не уйти, и пользователь видел вечное ожидание ответа.
+            // Запоминаем текст последнего ответа ДО отправки: иначе старый ответ
+            // с прошлого запроса принимался за новый, и чат «висел» в ожидании.
+            val baseline = runCatching { controller.readLastAnswer(web) }.getOrNull()
+            val sendReport = controller.sendMessageChecked(web, prompt)
+            if (!sendReport.ok) {
+                fail(sendReport.reason.ifBlank { "Не удалось отправить сообщение в веб-чат DeepSeek" })
+                return@launch
+            }
+            val answer = controller.waitForAnswer(web, baseline, onProgress = { p -> patchAssistant(p, true) }, sentPrompt = prompt)
+            val text = answer?.trim().orEmpty()
+            if (text.isEmpty()) {
+                fail("Не удалось прочитать ответ DeepSeek за отведённое время. Ответ мог прийти — откройте веб-чат кнопкой «🌐» и проверьте.")
+                return@launch
+            }
+            patchAssistant(text, false)
+            _uiState.update { it.copy(isGenerating = false, activeToolStatus = null, statusMessage = "") }
+            runCatching { dbHelper.saveMessage(chatId, assistantMessage.copy(text = text, isStreaming = false)) }
+        }
+    }
+
     fun sendMessage(
         userText: String = _uiState.value.inputText,
         explicitAttachment: AttachedDoc? = null,
@@ -1446,15 +1661,22 @@ class LLMViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Веб-провайдер без API-ключа: открываем встроенный чат DeepSeek и передаём промпт
+        // Веб-провайдер без API-ключа.
+        // Основной путь: фоновый WebView привязан и пользователь вошёл в аккаунт -
+        // сообщение уходит туда программно, ответ возвращается в обычную ленту чата.
+        // Полноэкранный веб-чат открывается только когда нужен ручной вход.
         if (stateSnapshot.providerType == LLMProviderType.DEEPSEEK_WEB) {
-            _uiState.update {
-                it.copy(
-                    isDeepSeekWebVisible = true,
-                    isBrowserVisible = false,
-                    deepSeekWebSeedPrompt = prompt.trim(),
-                    inputText = ""
-                )
+            if (DeepSeekWebBridge.isBound()) {
+                startHiddenWebExchange(prompt, stateSnapshot)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isDeepSeekWebVisible = true,
+                        isBrowserVisible = false,
+                        deepSeekWebSeedPrompt = prompt.trim(),
+                        inputText = ""
+                    )
+                }
             }
             return
         }
